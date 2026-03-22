@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Cyber Kalman Tracker</title>
+    <style>
+        :root {
+            --magenta: #ff00ff;
+            --neon-blue: #00f0ff;
+            --lime-green: #39ff14;
+            --bg-black: #000000;
+        }
+
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: var(--bg-black);
+            color: var(--lime-green);
+            font-family: 'Courier New', Courier, monospace;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            width: 100vw;
+        }
+
+        #container {
+            position: relative;
+            aspect-ratio: 9 / 16;
+            height: 100vh;
+            max-width: 100vw;
+            background: #050505;
+            overflow: hidden;
+            box-shadow: 0 0 50px rgba(0, 240, 255, 0.2);
+        }
+
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        #hud {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            z-index: 10;
+            padding: 20px;
+            box-sizing: border-box;
+            font-size: 10px;
+            text-shadow: 0 0 5px var(--lime-green);
+        }
+
+        .hud-item {
+            position: absolute;
+        }
+
+        .top-left { top: 20px; left: 20px; }
+        .top-right { top: 20px; right: 20px; text-align: right; }
+        .bottom-left { bottom: 20px; left: 20px; }
+        .bottom-right { bottom: 20px; right: 20px; text-align: right; }
+
+        .scan-line {
+            position: absolute;
+            width: 100%;
+            height: 2px;
+            background: rgba(57, 255, 20, 0.1);
+            top: 0;
+            left: 0;
+            pointer-events: none;
+            z-index: 5;
+            animation: scan 4s linear infinite;
+        }
+
+        @keyframes scan {
+            0% { top: 0; }
+            100% { top: 100%; }
+        }
+
+        #lock-on {
+            position: absolute;
+            border: 1px solid var(--lime-green);
+            width: 60px;
+            height: 60px;
+            display: none;
+            justify-content: center;
+            align-items: center;
+            transform: translate(-50%, -50%);
+            box-shadow: 0 0 10px var(--lime-green);
+            z-index: 15;
+        }
+
+        #lock-on::before {
+            content: 'LOCK-ON';
+            position: absolute;
+            top: -15px;
+            font-size: 8px;
+            letter-spacing: 2px;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <canvas id="bg-canvas"></canvas>
+        <canvas id="main-canvas"></canvas>
+        <div id="hud">
+            <div class="hud-item top-left">
+                SYSTEM: ACTIVE<br>
+                MODE: KALMAN_PREDICT<br>
+                LATENCY: <span id="val-latency">0.14ms</span>
+            </div>
+            <div class="hud-item top-right">
+                COV: <span id="val-cov">0.002</span><br>
+                GAIN: <span id="val-gain">0.854</span><br>
+                ID: CYBER-TK-01
+            </div>
+            <div class="hud-item bottom-left">
+                X: <span id="val-x">0</span><br>
+                Y: <span id="val-y">0</span><br>
+                DX: <span id="val-dx">0</span><br>
+                DY: <span id="val-dy">0</span>
+            </div>
+            <div class="hud-item bottom-right">
+                STATUS: <span id="val-status">TRACKING</span><br>
+                RECOVERY: <span id="val-recovery">OK</span><br>
+                TIMESTAMP: <span id="val-time">00:00:00</span>
+            </div>
+        </div>
+        <div id="lock-on"></div>
+        <div class="scan-line"></div>
+    </div>
+
+    <script>
+        /**
+         * Matrix Utilities
+         */
+        const Mat = {
+            identity: (n) => Array(n).fill(0).map((_, i) => Array(n).fill(0).map((_, j) => i === j ? 1 : 0)),
+            zeros: (r, c) => Array(r).fill(0).map(() => Array(c).fill(0)),
+            add: (A, B) => A.map((row, i) => row.map((val, j) => val + B[i][j])),
+            sub: (A, B) => A.map((row, i) => row.map((val, j) => val - B[i][j])),
+            mul: (A, B) => {
+                const r1 = A.length, c1 = A[0].length, c2 = B[0].length;
+                const res = Mat.zeros(r1, c2);
+                for (let i = 0; i < r1; i++)
+                    for (let j = 0; j < c2; j++)
+                        for (let k = 0; k < c1; k++)
+                            res[i][j] += A[i][k] * B[k][j];
+                return res;
+            },
+            transpose: (A) => A[0].map((_, i) => A.map(row => row[i])),
+            inverse2x2: (A) => {
+                const det = A[0][0] * A[1][1] - A[0][1] * A[1][0];
+                if (Math.abs(det) < 1e-10) return Mat.identity(2);
+                const invDet = 1 / det;
+                return [
+                    [A[1][1] * invDet, -A[0][1] * invDet],
+                    [-A[1][0] * invDet, A[0][0] * invDet]
+                ];
+            }
+        };
+
+        /**
+         * Kalman Filter Implementation
+         * State: [x, y, dx, dy]^T
+         */
+        class KalmanFilter {
+            constructor() {
+                this.x = [[0], [0], [0], [0]]; // State: x, y, dx, dy
+                this.P = Mat.mul(Mat.identity(4), [[1000, 0, 0, 0], [0, 1000, 0, 0], [0, 0, 1000, 0], [0, 0, 0, 1000]]); // Covariance
+                this.F = [[1, 0, 1, 0], [0, 1, 0, 1], [0, 0, 1, 0], [0, 0, 0, 1]]; // Transition
+                this.H = [[1, 0, 0, 0], [0, 1, 0, 0]]; // Measurement
+                this.Q = Mat.mul(Mat.identity(4), [[0.1, 0, 0, 0], [0, 0.1, 0, 0], [0, 0, 0.1, 0], [0, 0, 0, 0.1]]); // Process Noise
+                this.R = Mat.mul(Mat.identity(2), [[10, 0], [0, 10]]); // Measurement Noise
+            }
+
+            predict() {
+                this.x = Mat.mul(this.F, this.x);
+                this.P = Mat.add(Mat.mul(Mat.mul(this.F, this.P), Mat.transpose(this.F)), this.Q);
+                return this.x;
+            }
+
+            update(z) {
+                const y = Mat.sub(z, Mat.mul(this.H, this.x)); // Innovation
+                const S = Mat.add(Mat.mul(Mat.mul(this.H, this.P), Mat.transpose(this.H)), this.R); // Innovation Covariance
+                const K = Mat.mul(Mat.mul(this.P, Mat.transpose(this.H)), Mat.inverse2x2(S)); // Kalman Gain
+                
+                this.x = Mat.add(this.x, Mat.mul(K, y));
+                const I = Mat.identity(4);
+                this.P = Mat.mul(Mat.sub(I, Mat.mul(K, this.H)), this.P);
+                return K;
+            }
+        }
+
+        /**
+         * App Logic
+         */
+        const container = document.getElementById('container');
+        const mainCanvas = document.getElementById('main-canvas');
+        const bgCanvas = document.getElementById('bg-canvas');
+        const ctx = mainCanvas.getContext('2d');
+        const bgCtx = bgCanvas.getContext('2d');
+        const lockOn = document.getElementById('lock-on');
+
+        const kf = new KalmanFilter();
+        let mouseX = 0, mouseY = 0;
+        let lastMouseX = 0, lastMouseY = 0;
+        let isFirstMove = true;
+        let noiseLevel = 20;
+        let chaosMode = false;
+        let chaosTimer = 0;
+
+        const trails = [];
+        const noiseParticles = [];
+
+        function resize() {
+            const rect = container.getBoundingClientRect();
+            mainCanvas.width = rect.width;
+            mainCanvas.height = rect.height;
+            bgCanvas.width = rect.width;
+            bgCanvas.height = rect.height;
+            drawGrid();
+        }
+
+        function drawGrid() {
+            bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+            bgCtx.strokeStyle = 'rgba(57, 255, 20, 0.05)';
+            bgCtx.lineWidth = 1;
+            const step = 40;
+            for (let x = 0; x < bgCanvas.width; x += step) {
+                bgCtx.beginPath();
+                bgCtx.moveTo(x, 0);
+                bgCtx.lineTo(x, bgCanvas.height);
+                bgCtx.stroke();
+            }
+            for (let y = 0; y < bgCanvas.height; y += step) {
+                bgCtx.beginPath();
+                bgCtx.moveTo(0, y);
+                bgCtx.lineTo(bgCanvas.width, y);
+                bgCtx.stroke();
+            }
+        }
+
+        window.addEventListener('resize', resize);
+        container.addEventListener('mousemove', (e) => {
+            const rect = container.getBoundingClientRect();
+            mouseX = e.clientX - rect.left;
+            mouseY = e.clientY - rect.top;
+
+            if (isFirstMove) {
+                kf.x = [[mouseX], [mouseY], [0], [0]];
+                isFirstMove = false;
+            }
+
+            // Detect fast movement for noise burst
+            const dist = Math.sqrt((mouseX - lastMouseX)**2 + (mouseY - lastMouseY)**2);
+            if (dist > 50) {
+                createNoiseBurst(mouseX, mouseY);
+            }
+            lastMouseX = mouseX;
+            lastMouseY = mouseY;
+        });
+
+        function createNoiseBurst(x, y) {
+            for (let i = 0; i < 20; i++) {
+                noiseParticles.push({
+                    x, y,
+                    vx: (Math.random() - 0.5) * 10,
+                    vy: (Math.random() - 0.5) * 10,
+                    life: 1.0,
+                    color: '#ff00ff'
+                });
+            }
+        }
+
+        function updateHUD(kGain, pMatrix) {
+            document.getElementById('val-x').innerText = Math.round(kf.x[0][0]);
+            document.getElementById('val-y').innerText = Math.round(kf.x[1][0]);
+            document.getElementById('val-dx').innerText = kf.x[2][0].toFixed(2);
+            document.getElementById('val-dy').innerText = kf.x[3][0].toFixed(2);
+            document.getElementById('val-gain').innerText = kGain[0][0].toFixed(4);
+            document.getElementById('val-cov').innerText = pMatrix[0][0].toFixed(4);
+            document.getElementById('val-latency').innerText = (Math.random() * 0.2 + 0.1).toFixed(2) + 'ms';
+            
+            const now = new Date();
+            document.getElementById('val-time').innerText = now.toTimeString().split(' ')[0];
+
+            if (chaosMode) {
+                document.getElementById('val-status').innerText = 'ERROR: UNSTABLE';
+                document.getElementById('val-status').style.color = '#ff00ff';
+                document.getElementById('val-recovery').innerText = 'RETRYING...';
+            } else {
+                document.getElementById('val-status').innerText = 'TRACKING';
+                document.getElementById('val-status').style.color = '#39ff14';
+                document.getElementById('val-recovery').innerText = 'OK';
+            }
+        }
+
+        function drawCovarianceEllipse(x, y, P) {
+            // Eigenvalues of 2x2 covariance matrix
+            const a = P[0][0];
+            const b = P[0][1];
+            const c = P[1][1];
+            
+            const lambda1 = (a + c) / 2 + Math.sqrt(((a - c) / 2)**2 + b**2);
+            const lambda2 = (a + c) / 2 - Math.sqrt(((a - c) / 2)**2 + b**2);
+            
+            const angle = b === 0 ? (a >= c ? 0 : Math.PI/2) : Math.atan2(lambda1 - a, b);
+            
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.rotate(angle);
+            ctx.beginPath();
+            ctx.ellipse(0, 0, Math.sqrt(lambda1) * 2, Math.sqrt(lambda2) * 2, 0, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(0, 240, 255, 0.5)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.restore();
+
+            // Lock-on UI
+            if (Math.sqrt(lambda1) < 15 && !chaosMode) {
+                lockOn.style.display = 'flex';
+                lockOn.style.left = x + 'px';
+                lockOn.style.top = y + 'px';
+            } else {
+                lockOn.style.display = 'none';
+            }
+        }
+
+        function loop() {
+            ctx.clearRect(0, 0, mainCanvas.width, mainCanvas.height);
+
+            // Chaos Mode Logic
+            if (Math.random() < 0.005 && !chaosMode) {
+                chaosMode = true;
+                chaosTimer = 120;
+            }
+            if (chaosMode) {
+                noiseLevel = 100;
+                chaosTimer--;
+                if (chaosTimer <= 0) {
+                    chaosMode = false;
+                    noiseLevel = 20;
+                    // Visual feedback for recovery
+                    ctx.save();
+                    ctx.fillStyle = '#39ff14';
+                    ctx.font = 'bold 20px Courier New';
+                    ctx.textAlign = 'center';
+                    ctx.fillText('ERROR RECOVERY COMPLETED', mainCanvas.width/2, mainCanvas.height/2);
+                    ctx.restore();
+                }
+            }
+
+            // Kalman Predict
+            kf.predict();
+
+            // Observation with Noise
+            const zx = mouseX + (Math.random() - 0.5) * noiseLevel;
+            const zy = mouseY + (Math.random() - 0.5) * noiseLevel;
+            const z = [[zx], [zy]];
+
+            // Kalman Update
+            const K = kf.update(z);
+
+            // Draw Observation (Noise)
+            ctx.beginPath();
+            ctx.strokeStyle = '#ff00ff';
+            ctx.lineWidth = 2;
+            const size = 5;
+            ctx.moveTo(zx - size, zy - size);
+            ctx.lineTo(zx + size, zy + size);
+            ctx.moveTo(zx + size, zy - size);
+            ctx.lineTo(zx - size, zy + size);
+            ctx.stroke();
+
+            // Draw Prediction Trail
+            trails.push({x: kf.x[0][0], y: kf.x[1][0]});
+            if (trails.length > 30) trails.shift();
+
+            ctx.beginPath();
+            ctx.strokeStyle = '#00f0ff';
+            ctx.lineWidth = 2;
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = '#00f0ff';
+            for (let i = 0; i < trails.length; i++) {
+                const t = trails[i];
+                if (i === 0) ctx.moveTo(t.x, t.y);
+                else ctx.lineTo(t.x, t.y);
+            }
+            ctx.stroke();
+            ctx.shadowBlur = 0;
+
+            // Draw Current Estimate
+            ctx.beginPath();
+            ctx.fillStyle = '#00f0ff';
+            ctx.arc(kf.x[0][0], kf.x[1][0], 4, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Covariance Ellipse
+            drawCovarianceEllipse(kf.x[0][0], kf.x[1][0], kf.P);
+
+            // Noise Particles
+            for (let i = noiseParticles.length - 1; i >= 0; i--) {
+                const p = noiseParticles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.life -= 0.02;
+                if (p.life <= 0) {
+                    noiseParticles.splice(i, 1);
+                    continue;
+                }
+                ctx.fillStyle = `rgba(255, 0, 255, ${p.life})`;
+                ctx.fillRect(p.x, p.y, 2, 2);
+            }
+
+            // Future Prediction (5 steps)
+            let fx = kf.x[0][0];
+            let fy = kf.x[1][0];
+            const dx = kf.x[2][0];
+            const dy = kf.x[3][0];
+            
+            ctx.setLineDash([5, 5]);
+            ctx.beginPath();
+            ctx.strokeStyle = 'rgba(0, 240, 255, 0.5)';
+            ctx.moveTo(fx, fy);
+            for (let i = 1; i <= 10; i++) {
+                fx += dx;
+                fy += dy;
+                ctx.lineTo(fx, fy);
+            }
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            updateHUD(K, kf.P);
+            requestAnimationFrame(loop);
+        }
+
+        resize();
+        requestAnimationFrame(loop);
+    </script>
+</body>
+</html>
